@@ -30,20 +30,25 @@ struct MetricSnapshot: Sendable {
     )
 }
 
+struct ProcessRankings: Sendable {
+    let cpu: [ProcessUsage]? // No CPU delta until the first two scans.
+    let memory: [ProcessUsage]
+}
+
 @MainActor
 final class MonitorStore: ObservableObject {
     @Published var snapshot: MetricSnapshot = .zero
     @Published var history: [MetricSnapshot] = []
     @Published private(set) var batteryHistory: [BatteryPoint] = []
-    @Published var topCPUProcesses: [ProcessUsage] = []
-    @Published var topMemoryProcesses: [ProcessUsage] = []
+    @Published private(set) var processHistory: [Date: ProcessRankings] = [:]
+    @Published private(set) var liveProcesses: ProcessRankings?
+    @Published var isPanelVisible = false
 
     private let batteryRecorder: BatteryHistory
     private var lastSystemBatteryRefresh: Date = .distantPast
     private var usingSystemBatteryHistory = false
-    private let processSampler = ProcessSampler()
+    private var processSampler: ProcessSampler?
     private var processTask: Task<Void, Never>?
-    private var processGeneration = 0
     private var timer: Timer?
     private(set) var refreshInterval: Double = 1
     private var previousCPU: [UInt64]?
@@ -63,6 +68,7 @@ final class MonitorStore: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        processSampler = ProcessSampler()
         poll()
         scheduleTimer()
     }
@@ -72,11 +78,6 @@ final class MonitorStore: ObservableObject {
         guard adjusted != refreshInterval else { return }
         refreshInterval = adjusted
         if timer != nil { scheduleTimer() }
-        // Restart process sampling so the new cadence takes effect immediately.
-        if processTask != nil {
-            stopProcessSampling()
-            startProcessSampling()
-        }
     }
 
     private func scheduleTimer() {
@@ -91,7 +92,10 @@ final class MonitorStore: ObservableObject {
     }
 
     func stop() {
-        stopProcessSampling()
+        processTask?.cancel()
+        processTask = nil
+        processSampler = nil
+        liveProcesses = nil
         timer?.invalidate()
         timer = nil
         previousCPU = nil
@@ -99,26 +103,16 @@ final class MonitorStore: ObservableObject {
         previousNetworkTime = nil
     }
 
-    func startProcessSampling() {
-        guard processTask == nil else { return }
-        processGeneration += 1
-        let generation = processGeneration
+    private func captureProcesses(at timestamp: Date) {
+        guard let processSampler, processTask == nil else { return }
         processTask = Task { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                let result = await processSampler.sample()
-                guard !Task.isCancelled, generation == processGeneration else { break }
-                topCPUProcesses = result.cpu
-                topMemoryProcesses = result.memory
-                try? await Task.sleep(for: .seconds(refreshInterval))
-            }
+            let result = await processSampler.sample()
+            guard let self, !Task.isCancelled else { return }
+            self.processTask = nil
+            guard self.history.contains(where: { $0.timestamp == timestamp }) else { return }
+            self.processHistory[timestamp] = result
+            self.liveProcesses = result
         }
-    }
-
-    func stopProcessSampling() {
-        processGeneration += 1
-        processTask?.cancel()
-        processTask = nil
     }
 
     private func poll() {
@@ -161,8 +155,13 @@ final class MonitorStore: ObservableObject {
         snapshot = current
         history.append(current)
         if history.count > 60 {
-            history.removeFirst(history.count - 60)
+            let expired = history.prefix(history.count - 60).map(\.timestamp)
+            history.removeFirst(expired.count)
+            for timestamp in expired where processHistory[timestamp] != nil {
+                processHistory.removeValue(forKey: timestamp)
+            }
         }
+        captureProcesses(at: now)
     }
 
     private func cpuUsage() -> Double? {

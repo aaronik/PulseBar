@@ -71,11 +71,11 @@ final class PulseBarApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidShow(_ notification: Notification) {
-        store.startProcessSampling()
+        store.isPanelVisible = true
     }
 
     func popoverDidClose(_ notification: Notification) {
-        store.stopProcessSampling()
+        store.isPanelVisible = false
     }
 
     private func renderStatus(_ history: [MetricSnapshot]) {

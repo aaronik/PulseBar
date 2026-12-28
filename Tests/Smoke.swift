@@ -8,6 +8,7 @@ struct Smoke {
         let store = MonitorStore()
         store.start()
         store.start()
+        let firstTick = store.snapshot.timestamp
         try await Task.sleep(for: .seconds(2.3))
         let sample = store.snapshot
         precondition((2...4).contains(store.history.count), "Timer was duplicated or did not run")
@@ -34,6 +35,12 @@ struct Smoke {
         } else {
             precondition(sample.battery == nil, "No-battery machine should omit battery reading")
         }
+        precondition(!store.isPanelVisible)
+        precondition(store.processHistory[firstTick]?.memory.isEmpty == false,
+                     "No memory rankings recorded with the panel closed")
+        precondition(store.processHistory[firstTick]?.cpu == nil, "First process scan had no CPU baseline")
+        precondition(store.processHistory.contains { $0.key != firstTick && $0.value.cpu != nil },
+                     "No CPU deltas recorded with the panel closed")
         store.setRefreshInterval(4)
         precondition(store.refreshInterval == 4, "Refresh rate did not change")
         let slowCount = store.history.count
@@ -44,8 +51,10 @@ struct Smoke {
         precondition(store.history.count > slowCount, "Timer did not resume at faster interval")
         store.stop()
         let count = store.history.count
+        let rankingsCount = store.processHistory.count
         try await Task.sleep(for: .seconds(1.2))
         precondition(store.history.count == count, "Timer continued after stop")
+        precondition(store.processHistory.count == rankingsCount, "Process scans continued after stop")
 
         let base = Date(timeIntervalSince1970: 1000)
         let timeline = (0..<60).map { index -> MetricSnapshot in
@@ -100,13 +109,43 @@ struct Smoke {
         precondition(abs(StatusNetworkScale.bytesPerSecond(for: [networkPoint(down: 0, up: 50_000)]) - 57_500) < 0.01,
                      "Upload and download should share the same scale")
 
+        let uneven = [timeline[0], timeline[1], timeline[10]]
+        precondition(GraphTimeline.nearestSample(in: uneven, at: 0)?.timestamp == timeline[0].timestamp)
+        precondition(GraphTimeline.nearestSample(in: uneven, at: 0.3)?.timestamp == timeline[1].timestamp)
+        precondition(GraphTimeline.nearestSample(in: uneven, at: 0.7)?.timestamp == timeline[10].timestamp)
+        precondition(GraphTimeline.nearestSample(in: [], at: 0.5) == nil)
+
+        let pointer = CGPoint(x: 100, y: 20)
+        let rankings = ProcessRankings(cpu: [], memory: [])
+        let inspection = GraphInspection.update(nil, pointer: pointer, width: 100, samples: uneven,
+                                                processHistory: [timeline[10].timestamp: rankings])
+        let newer = Array(timeline.suffix(48))
+        let stationary = GraphInspection.update(inspection, pointer: pointer, width: 100, samples: newer,
+                                                 processHistory: [:])
+        precondition(stationary?.samples.map(\.timestamp) == uneven.map(\.timestamp))
+        precondition(stationary?.selected.timestamp == timeline[10].timestamp && stationary?.rankings != nil,
+                     "Stationary hover must not lose the sample or its rankings after they age out")
+        let moved = GraphInspection.update(stationary, pointer: CGPoint(x: 0, y: 21), width: 100,
+                                            samples: newer, processHistory: [:])
+        precondition(moved?.samples.map(\.timestamp) == uneven.map(\.timestamp) &&
+                     moved?.selected.timestamp == timeline[0].timestamp,
+                     "Scrubbing should select another tick without advancing the chart")
+        precondition(moved?.rankings == nil, "Do not carry process rankings over to a different tick")
+        let returned = GraphInspection.update(moved, pointer: pointer, width: 100,
+                                               samples: newer, processHistory: [:])
+        precondition(returned?.rankings != nil, "Frozen rankings should remain available throughout the hover")
+        let reentered = GraphInspection.update(nil, pointer: pointer, width: 100, samples: newer, processHistory: [:])
+        precondition(reentered?.selected.timestamp == timeline.last?.timestamp,
+                     "A new hover session should start with the latest history")
+
         let sampler = ProcessSampler()
         _ = await sampler.sample()
         try await Task.sleep(for: .seconds(1.2))
         let processes = await sampler.sample()
         precondition(!processes.memory.isEmpty && processes.memory.count <= 5, "Missing memory rankings")
-        precondition(!processes.cpu.isEmpty && processes.cpu.count <= 5, "Missing CPU rankings")
-        precondition(zip(processes.cpu, processes.cpu.dropFirst()).allSatisfy { $0.cpu >= $1.cpu })
+        let cpu = processes.cpu ?? []
+        precondition(!cpu.isEmpty && cpu.count <= 5, "Missing CPU rankings")
+        precondition(zip(cpu, cpu.dropFirst()).allSatisfy { $0.cpu >= $1.cpu })
         precondition(zip(processes.memory, processes.memory.dropFirst()).allSatisfy { $0.residentBytes >= $1.residentBytes })
 
         let suite = "PulseBar.Smoke.\(UUID().uuidString)"

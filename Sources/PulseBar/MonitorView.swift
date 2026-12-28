@@ -4,6 +4,8 @@ import SwiftUI
 struct MonitorView: View {
     @ObservedObject var store: MonitorStore
     @ObservedObject var settings: DisplaySettings
+    @State private var cpuHover: GraphInspection?
+    @State private var memoryHover: GraphInspection?
 
     private var snapshot: MetricSnapshot { store.snapshot }
 
@@ -71,6 +73,12 @@ struct MonitorView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 12)
         .preferredColorScheme(.dark)
+        .onChange(of: store.isPanelVisible) { active in
+            if !active {
+                cpuHover = nil
+                memoryHover = nil
+            }
+        }
     }
 
     private var header: some View {
@@ -107,7 +115,10 @@ struct MonitorView: View {
     }
 
     private var cpuSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let samples = cpuHover?.samples ?? graphHistory
+        let selected = cpuHover?.selected
+        let processes = cpuHover == nil ? store.liveProcesses?.cpu : cpuHover?.rankings?.cpu
+        return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     sectionLabel("PROCESSOR", symbol: "cpu", color: Palette.cyan)
@@ -116,7 +127,7 @@ struct MonitorView: View {
                         .foregroundStyle(Palette.secondary)
                 }
                 Spacer()
-                Text(percent(snapshot.cpu))
+                Text(percent(selected?.cpu ?? snapshot.cpu))
                     .font(.system(size: 34, weight: .light, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(Palette.primary)
@@ -124,19 +135,14 @@ struct MonitorView: View {
 
             HStack(spacing: 8) {
                 graphAxis(top: "100%", bottom: "0%")
-                MonitorGraph(
-                    series: [graphHistory.map(\.cpu)],
-                    timestamps: graphHistory.map(\.timestamp),
-                    colors: [Palette.cyan],
-                    ceiling: 1,
-                    fillFirst: true
-                )
-                .accessibilityLabel("CPU history, zero to one hundred percent")
+                processGraph(samples: samples, selected: selected, hover: $cpuHover,
+                             metric: \.cpu, color: Palette.cyan)
+                    .accessibilityLabel("CPU history, zero to one hundred percent")
             }
             .frame(height: 76)
-            graphTimeAxis(samples: graphHistory, scaleLabel: "100%")
+            graphTimeAxis(samples: samples, scaleLabel: "100%", paused: cpuHover != nil)
 
-            processList("TOP CPU PROCESSES", processes: store.topCPUProcesses, color: Palette.cyan) {
+            processList("TOP CPU PROCESSES", processes: processes, at: selected?.timestamp, color: Palette.cyan) {
                 String(format: "%.1f%%", $0.cpu)
             }
         }
@@ -145,39 +151,37 @@ struct MonitorView: View {
     }
 
     private var memorySection: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        let samples = memoryHover?.samples ?? graphHistory
+        let selected = memoryHover?.selected
+        let processes = memoryHover == nil ? store.liveProcesses?.memory : memoryHover?.rankings?.memory
+        return VStack(alignment: .leading, spacing: 13) {
             HStack {
                 sectionLabel("MEMORY", symbol: "memorychip", color: Palette.purple)
                 Spacer()
-                Text(percent(snapshot.memory))
+                Text(percent(selected?.memory ?? snapshot.memory))
                     .font(.system(size: 18, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(Palette.primary)
             }
             HStack(spacing: 8) {
                 graphAxis(top: "100%", bottom: "0%")
-                MonitorGraph(
-                    series: [graphHistory.map(\.memory)],
-                    timestamps: graphHistory.map(\.timestamp),
-                    colors: [Palette.purple],
-                    ceiling: 1,
-                    fillFirst: true
-                )
-                .accessibilityLabel("Memory history, zero to one hundred percent")
+                processGraph(samples: samples, selected: selected, hover: $memoryHover,
+                             metric: \.memory, color: Palette.purple)
+                    .accessibilityLabel("Memory history, zero to one hundred percent")
             }
             .frame(height: 62)
-            graphTimeAxis(samples: graphHistory, scaleLabel: "100%")
+            graphTimeAxis(samples: samples, scaleLabel: "100%", paused: memoryHover != nil)
 
             HStack {
-                Text("\(byteString(snapshot.usedMemory)) used")
+                Text("\(byteString((selected ?? snapshot).usedMemory)) used")
                     .foregroundStyle(Palette.secondary)
                 Spacer()
-                Text("\(byteString(snapshot.totalMemory)) total")
+                Text("\(byteString((selected ?? snapshot).totalMemory)) total")
                     .foregroundStyle(Palette.muted)
             }
             .font(.system(size: 11, weight: .medium, design: .monospaced))
 
-            processList("TOP MEMORY PROCESSES", processes: store.topMemoryProcesses, color: Palette.purple) {
+            processList("TOP MEMORY PROCESSES", processes: processes, at: selected?.timestamp, color: Palette.purple) {
                 byteString($0.residentBytes)
             }
         }
@@ -443,25 +447,68 @@ struct MonitorView: View {
         .padding(.vertical, 10)
     }
 
+    private func processGraph(
+        samples: [MetricSnapshot], selected: MetricSnapshot?, hover: Binding<GraphInspection?>,
+        metric: KeyPath<MetricSnapshot, Double>, color: Color
+    ) -> some View {
+        GeometryReader { geometry in
+            MonitorGraph(
+                series: [samples.map { $0[keyPath: metric] }],
+                timestamps: samples.map(\.timestamp), colors: [color], ceiling: 1, fillFirst: true
+            )
+            .overlay(alignment: .leading) {
+                if let selected, let first = samples.first, let last = samples.last {
+                    let fraction = GraphTimeline.position(of: selected.timestamp, from: first.timestamp, to: last.timestamp) ?? 0
+                    let x = geometry.size.width * CGFloat(fraction)
+                    Rectangle().fill(color.opacity(0.75)).frame(width: 1)
+                        .offset(x: min(x, max(0, geometry.size.width - 1)))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let location):
+                    guard hover.wrappedValue?.pointer != location else { return }
+                    hover.wrappedValue = GraphInspection.update(
+                        hover.wrappedValue, pointer: location, width: geometry.size.width,
+                        samples: graphHistory, processHistory: store.processHistory
+                    )
+                case .ended:
+                    hover.wrappedValue = nil
+                }
+            }
+        }
+    }
+
     private func processList(
         _ title: String,
-        processes: [ProcessUsage],
+        processes: [ProcessUsage]?,
+        at timestamp: Date?,
         color: Color,
         value: @escaping (ProcessUsage) -> String
     ) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(title)
-                .font(.system(size: 9, weight: .bold, design: .rounded))
-                .tracking(1.1)
-                .foregroundStyle(Palette.muted)
-                .padding(.bottom, 2)
-
-            if processes.isEmpty {
-                Text("Collecting process activity…")
-                    .font(.system(size: 11))
+            HStack {
+                Text(title)
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .tracking(1.1)
                     .foregroundStyle(Palette.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+                Spacer()
+                if let timestamp {
+                    Text(timestamp, format: .dateTime.hour().minute().second())
+                        .monospacedDigit()
+                        .foregroundStyle(color)
+                        .accessibilityLabel("Sample time: \(timestamp.formatted(date: .omitted, time: .standard))")
+                } else {
+                    Text("LIVE").foregroundStyle(Palette.muted)
+                }
+            }
+            .font(.system(size: 9, weight: .medium))
+            .padding(.bottom, 2)
+
+            if let processes, !processes.isEmpty {
                 ForEach(processes, id: \.pid) { process in
                     HStack(spacing: 8) {
                         Circle().fill(color.opacity(0.75)).frame(width: 4, height: 4)
@@ -478,6 +525,12 @@ struct MonitorView: View {
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("\(process.name), process \(process.pid), \(value(process))")
                 }
+            } else {
+                Text(processes != nil ? "No ranked processes" :
+                     timestamp != nil ? "No process sample for this tick" : "Collecting process activity…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(11)
@@ -503,7 +556,7 @@ struct MonitorView: View {
         .accessibilityLabel("Battery history from 48 hours ago to now")
     }
 
-    private func graphTimeAxis(samples: [MetricSnapshot], scaleLabel: String) -> some View {
+    private func graphTimeAxis(samples: [MetricSnapshot], scaleLabel: String, paused: Bool = false) -> some View {
         HStack(spacing: 8) {
             Text(scaleLabel)
                 .hidden()
@@ -511,12 +564,13 @@ struct MonitorView: View {
             HStack {
                 Text(GraphTimeline.label(for: samples))
                 Spacer()
-                Text("NOW")
+                Text(paused ? "PAUSED" : "NOW")
             }
         }
         .font(.system(size: 9, weight: .medium, design: .monospaced))
         .foregroundStyle(Palette.muted)
-        .accessibilityLabel("History from \(GraphTimeline.label(for: samples)) to now")
+        .accessibilityLabel(paused ? "Paused graph, history span \(GraphTimeline.label(for: samples))" :
+                            "History from \(GraphTimeline.label(for: samples)) to now")
     }
 
     private func graphAxis(top: String, bottom: String) -> some View {
@@ -654,11 +708,10 @@ private struct MonitorGraph: View {
                 let times = Array(timestamps.suffix(values.count))
                 let start = timeRange?.lowerBound ?? times.first ?? .distantPast
                 let end = timeRange?.upperBound ?? times.last ?? .distantPast
-                let span = end.timeIntervalSince(start)
                 let points = values.enumerated().map { offset, value in
-                    let progress = times.count == values.count && span > 0
-                        ? times[offset].timeIntervalSince(start) / span
-                        : Double(offset) / Double(max(values.count - 1, 1))
+                    let timePosition = times.count == values.count
+                        ? GraphTimeline.position(of: times[offset], from: start, to: end) : nil
+                    let progress = timePosition ?? Double(offset) / Double(max(values.count - 1, 1))
                     return CGPoint(
                         x: size.width * CGFloat(min(1, max(0, progress))),
                         y: inset + height * (1 - CGFloat(min(max(value.isFinite ? value : 0, 0) / scale, 1)))
